@@ -45,6 +45,8 @@ type Reader struct {
 	dict       []byte // what the next block can refer to; see slideWindow
 	presetDict []byte
 	dictID     uint32 // from DictionaryIDOption, or 0
+	limit      int64  // from OutputLimitOption, or 0 for no limit
+	count      int64  // uncompressed bytes delivered since the last Reset
 }
 
 func (*Reader) private() {}
@@ -81,6 +83,20 @@ func (r *Reader) isNotConcurrent() bool {
 	return r.num == 1
 }
 
+// limited reports whether an output limit is set (see OutputLimitOption).
+func (r *Reader) limited() bool {
+	return r.limit > 0
+}
+
+// limitErr stops any concurrent read-ahead and returns the output limit error.
+func (r *Reader) limitErr() error {
+	if !r.isNotConcurrent() {
+		// Don't leave a concurrent read-ahead using the source.
+		r.frame.Blocks.StopR()
+	}
+	return fmt.Errorf("%w: %d bytes", lz4errors.ErrOutputLimitExceeded, r.limit)
+}
+
 func (r *Reader) init() error {
 	err := r.frame.ParseHeaders(r.src)
 	if err != nil {
@@ -99,6 +115,11 @@ func (r *Reader) init() error {
 		// We can't decompress dependent blocks concurrently.
 		// Instead of throwing an error to the user, silently drop concurrency
 		r.num = 1
+	}
+	if fd := &r.frame.Descriptor; r.limited() && fd.Flags.Size() && fd.ContentSize > uint64(r.limit-r.count) {
+		// The declared content size alone exceeds the remaining budget.
+		return fmt.Errorf("%w: content size %d with %d bytes left",
+			lz4errors.ErrOutputLimitExceeded, fd.ContentSize, r.limit-r.count)
 	}
 	data, err := r.frame.InitR(r.src, r.num, r.presetDict)
 	if err != nil {
@@ -152,8 +173,8 @@ func (r *Reader) Read(buf []byte) (n int, err error) {
 					return
 				}
 
-				// Check for a new stream.
-				r.Reset(r.src)
+				// Check for a new stream; the output limit budget carries over.
+				r.reset(r.src)
 				if err = r.init(); r.state.next(err) {
 					return
 				}
@@ -172,18 +193,38 @@ func (r *Reader) Read(buf []byte) (n int, err error) {
 				return
 			}
 		}
+		var over bool
 		if bn == 0 {
 			// Fill buf with buffered data.
-			bn = copy(buf, r.data[r.idx:])
+			src := r.data[r.idx:]
+			if r.limited() {
+				if remain := r.limit - r.count; int64(len(src)) > remain {
+					// The output limit cuts the buffered data short.
+					src = src[:remain]
+				}
+			}
+			bn = copy(buf, src)
 			r.idx += bn
 			if r.idx == len(r.data) {
 				// All data read, get ready for the next Read.
 				r.idx = 0
+			} else if r.limited() && r.count+int64(bn) >= r.limit {
+				// Undelivered bytes remain past the limit.
+				over = true
 			}
+		} else if r.limited() && r.count+int64(bn) > r.limit {
+			// The block was uncompressed into buf: deliver only up to the limit.
+			bn = int(r.limit - r.count)
+			over = true
 		}
 		buf = buf[bn:]
 		n += bn
+		r.count += int64(bn)
 		r.handler(bn)
+		if over {
+			err = r.limitErr()
+			return
+		}
 	}
 	return
 }
@@ -248,7 +289,15 @@ func slideWindow(window, block []byte) []byte {
 // No access to reader is performed.
 // With concurrency, Reset waits for a read of the previous source that is in
 // progress to return; the previous source is then no longer used.
+// Reset also restores the full OutputLimitOption budget.
 func (r *Reader) Reset(reader io.Reader) {
+	r.reset(reader)
+	r.count = 0
+}
+
+// reset is Reset but keeps the output limit budget, so that the limit
+// covers the concatenated frames of a stream.
+func (r *Reader) reset(reader io.Reader) {
 	lz4block.Put(r.data)
 	r.data = nil
 	r.frame.Reset(r.num)
@@ -293,14 +342,25 @@ func (r *Reader) WriteTo(w io.Writer) (n int64, err error) {
 
 	if r.idx > 0 {
 		// A previous Read left part of the current block unconsumed.
+		data := r.data[r.idx:]
+		over := r.limited() && r.count+int64(len(data)) > r.limit
+		if over {
+			// Deliver only up to the output limit.
+			data = data[:r.limit-r.count]
+		}
 		var bn int
-		bn, err = w.Write(r.data[r.idx:])
+		bn, err = w.Write(data)
 		n += int64(bn)
+		r.count += int64(bn)
 		r.idx = 0
 		if err != nil {
 			return
 		}
 		r.handler(bn)
+		if over {
+			err = r.limitErr()
+			return
+		}
 	}
 
 	for {
@@ -311,11 +371,9 @@ func (r *Reader) WriteTo(w io.Writer) (n int64, err error) {
 			// Uncompress into r.data, which init sizes for every frame.
 			_, err = r.read(nil)
 			dst = r.data
-			bn = len(dst)
 		} else {
 			var ok bool
 			dst, ok = <-r.reads
-			bn = len(dst)
 			if !ok {
 				// The read loop has exited: something went wrong or we are done.
 				err = r.frame.Blocks.ErrorR()
@@ -329,8 +387,8 @@ func (r *Reader) WriteTo(w io.Writer) (n int64, err error) {
 			if err != nil {
 				return
 			}
-			// Check for a new stream.
-			r.Reset(r.src)
+			// Check for a new stream; the output limit budget carries over.
+			r.reset(r.src)
 			if err = r.init(); r.state.next(err) {
 				if err == io.EOF {
 					err = nil
@@ -344,13 +402,23 @@ func (r *Reader) WriteTo(w io.Writer) (n int64, err error) {
 		default:
 			return
 		}
-		r.handler(bn)
+		over := r.limited() && r.count+int64(len(dst)) > r.limit
+		if over {
+			// Deliver only up to the output limit.
+			dst = dst[:r.limit-r.count]
+		}
+		r.handler(len(dst))
 		bn, err = w.Write(dst)
 		if !r.isNotConcurrent() {
 			lz4block.Put(dst)
 		}
 		n += int64(bn)
+		r.count += int64(bn)
 		if err != nil {
+			return
+		}
+		if over {
+			err = r.limitErr()
 			return
 		}
 	}

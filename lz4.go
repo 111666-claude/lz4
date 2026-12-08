@@ -289,4 +289,7 @@ const (
 	// from the content size in its descriptor, unless that is 0, which means unknown, or
 	// when writing a frame whose data differs from SizeOption.
 	ErrInvalidContentSize = lz4errors.ErrInvalidContentSize
+	// ErrOutputLimitExceeded is returned when the uncompressed output of a Reader
+	// exceeds the limit set by OutputLimitOption.
+	ErrOutputLimitExceeded = lz4errors.ErrOutputLimitExceeded
 )

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/pierrec/lz4/v4"
+	"github.com/pierrec/lz4/v4/internal/xxh32"
 )
 
 func _o(s ...lz4.Option) []lz4.Option {
@@ -874,5 +875,342 @@ func TestReaderConcurrentResetMidStream(t *testing.T) {
 	}
 	if !bytes.Equal(out, in) {
 		t.Fatal("output mismatch after resets")
+	}
+}
+
+// makeFrame compresses raw into a single LZ4 frame.
+func makeFrame(t *testing.T, raw []byte, opts ...lz4.Option) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := lz4.NewWriter(&buf)
+	if err := zw.Apply(opts...); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := zw.Write(raw); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func checkOutputLimit(t *testing.T, got []byte, err error, want []byte, exceeded bool) {
+	t.Helper()
+	if !bytes.Equal(got, want) {
+		t.Fatalf("got %d bytes, want %d", len(got), len(want))
+	}
+	if exceeded {
+		if !errors.Is(err, lz4.ErrOutputLimitExceeded) {
+			t.Fatalf("got error %v, want ErrOutputLimitExceeded", err)
+		}
+	} else if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+// The same valid 1024-byte frame under output limits of 512 and 1024: Read
+// and WriteTo must deliver the same bytes, at most the limit, and agree on
+// the error.
+func TestReaderOutputLimit(t *testing.T) {
+	raw := make([]byte, 1024)
+	for i := range raw {
+		raw[i] = byte(i%251 + i/513)
+	}
+	frame := makeFrame(t, raw)
+
+	for _, limit := range []int64{512, 1024} {
+		exceeded := int64(len(raw)) > limit
+		want := raw
+		if exceeded {
+			want = raw[:limit]
+		}
+		for _, conc := range []int{1, 4} {
+			prefix := fmt.Sprintf("limit=%d/concurrency=%d", limit, conc)
+			t.Run(prefix+"/Read", func(t *testing.T) {
+				zr := lz4.NewReader(bytes.NewReader(frame))
+				if err := zr.Apply(lz4.ConcurrencyOption(conc), lz4.OutputLimitOption(limit)); err != nil {
+					t.Fatal(err)
+				}
+				got, err := io.ReadAll(zr)
+				checkOutputLimit(t, got, err, want, exceeded)
+			})
+			t.Run(prefix+"/WriteTo", func(t *testing.T) {
+				zr := lz4.NewReader(bytes.NewReader(frame))
+				if err := zr.Apply(lz4.ConcurrencyOption(conc), lz4.OutputLimitOption(limit)); err != nil {
+					t.Fatal(err)
+				}
+				var out bytes.Buffer
+				n, err := zr.WriteTo(&out)
+				if got := out.Bytes(); n != int64(len(got)) {
+					t.Fatalf("WriteTo reported %d bytes, wrote %d", n, len(got))
+				}
+				checkOutputLimit(t, out.Bytes(), err, want, exceeded)
+			})
+		}
+	}
+}
+
+// Reading with a buffer smaller than the remaining budget must not lose or
+// skip bytes: the limit cuts the stream at exactly the same place.
+func TestReaderOutputLimitSmallReads(t *testing.T) {
+	raw := make([]byte, 1024)
+	for i := range raw {
+		raw[i] = byte(i%251 + i/513)
+	}
+	frame := makeFrame(t, raw)
+
+	for _, conc := range []int{1, 4} {
+		t.Run(fmt.Sprintf("concurrency=%d", conc), func(t *testing.T) {
+			zr := lz4.NewReader(bytes.NewReader(frame))
+			if err := zr.Apply(lz4.ConcurrencyOption(conc), lz4.OutputLimitOption(512)); err != nil {
+				t.Fatal(err)
+			}
+			var out []byte
+			buf := make([]byte, 7)
+			for {
+				n, err := zr.Read(buf)
+				out = append(out, buf[:n]...)
+				if err != nil {
+					if !errors.Is(err, lz4.ErrOutputLimitExceeded) {
+						t.Fatalf("got error %v, want ErrOutputLimitExceeded", err)
+					}
+					break
+				}
+				if n == 0 {
+					t.Fatal("no progress")
+				}
+			}
+			if !bytes.Equal(out, raw[:512]) {
+				t.Fatalf("got %d bytes, want 512", len(out))
+			}
+		})
+	}
+}
+
+// A Read with a buffer at least one block in size uncompresses into it
+// directly; the limit must still cut the delivery at the exact byte.
+func TestReaderOutputLimitDirectRead(t *testing.T) {
+	raw := make([]byte, 1024)
+	for i := range raw {
+		raw[i] = byte(i%251 + i/513)
+	}
+	frame := makeFrame(t, raw, lz4.BlockSizeOption(lz4.Block64Kb))
+
+	zr := lz4.NewReader(bytes.NewReader(frame))
+	if err := zr.Apply(lz4.OutputLimitOption(512)); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, lz4.Block64Kb)
+	n, err := zr.Read(buf)
+	if !errors.Is(err, lz4.ErrOutputLimitExceeded) {
+		t.Fatalf("got error %v, want ErrOutputLimitExceeded", err)
+	}
+	if n != 512 {
+		t.Fatalf("got %d bytes, want 512", n)
+	}
+	if !bytes.Equal(buf[:n], raw[:512]) {
+		t.Fatal("delivered data does not match the input")
+	}
+}
+
+// A frame whose declared content size exceeds the remaining budget is
+// rejected before delivering anything; one that declares too little is
+// caught by the actual count, and the declared size keeps its meaning when
+// the limit is not exceeded.
+func TestReaderOutputLimitDeclaredSize(t *testing.T) {
+	raw := make([]byte, 1024)
+	for i := range raw {
+		raw[i] = byte(i%251 + i/513)
+	}
+	frame := makeFrame(t, raw, lz4.SizeOption(uint64(len(raw))))
+
+	// The declared size alone is over the limit.
+	for _, conc := range []int{1, 4} {
+		zr := lz4.NewReader(bytes.NewReader(frame))
+		if err := zr.Apply(lz4.ConcurrencyOption(conc), lz4.OutputLimitOption(512)); err != nil {
+			t.Fatal(err)
+		}
+		got, err := io.ReadAll(zr)
+		if len(got) != 0 {
+			t.Fatalf("got %d bytes, want none", len(got))
+		}
+		if !errors.Is(err, lz4.ErrOutputLimitExceeded) {
+			t.Fatalf("got error %v, want ErrOutputLimitExceeded", err)
+		}
+	}
+
+	// The declared size exactly at the limit is fine.
+	zr := lz4.NewReader(bytes.NewReader(frame))
+	if err := zr.Apply(lz4.OutputLimitOption(1024)); err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(zr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, raw) {
+		t.Fatalf("got %d bytes, want %d", len(got), len(raw))
+	}
+
+	// A frame that declares less than it holds: patch the content size down
+	// and fix the header checksum. The actual count must still apply.
+	lying := bytes.Clone(frame)
+	binary.LittleEndian.PutUint64(lying[6:14], 100)
+	lying[14] = byte(xxh32.ChecksumZero(lying[4:14]) >> 8)
+
+	zr = lz4.NewReader(bytes.NewReader(lying))
+	if err := zr.Apply(lz4.OutputLimitOption(512)); err != nil {
+		t.Fatal(err)
+	}
+	got, err = io.ReadAll(zr)
+	if !errors.Is(err, lz4.ErrOutputLimitExceeded) {
+		t.Fatalf("got error %v, want ErrOutputLimitExceeded", err)
+	}
+	if !bytes.Equal(got, raw[:512]) {
+		t.Fatalf("got %d bytes, want 512", len(got))
+	}
+
+	// With the limit above the real size, the size lie is still reported.
+	zr = lz4.NewReader(bytes.NewReader(lying))
+	if err := zr.Apply(lz4.OutputLimitOption(4096)); err != nil {
+		t.Fatal(err)
+	}
+	got, err = io.ReadAll(zr)
+	if !errors.Is(err, lz4.ErrInvalidContentSize) {
+		t.Fatalf("got error %v, want ErrInvalidContentSize", err)
+	}
+	if !bytes.Equal(got, raw) {
+		t.Fatalf("got %d bytes, want %d", len(got), len(raw))
+	}
+}
+
+// The limit budget covers all the concatenated frames of a stream.
+func TestReaderOutputLimitConcatenated(t *testing.T) {
+	raw := make([]byte, 1024)
+	for i := range raw {
+		raw[i] = byte(i%251 + i/513)
+	}
+	frame := makeFrame(t, raw)
+	stream := append(bytes.Clone(frame), frame...)
+	full := append(bytes.Clone(raw), raw...)
+
+	for _, limit := range []int64{1500, 2048} {
+		exceeded := int64(len(full)) > limit
+		want := full
+		if exceeded {
+			want = full[:limit]
+		}
+		for _, conc := range []int{1, 4} {
+			prefix := fmt.Sprintf("limit=%d/concurrency=%d", limit, conc)
+			t.Run(prefix+"/Read", func(t *testing.T) {
+				zr := lz4.NewReader(bytes.NewReader(stream))
+				if err := zr.Apply(lz4.ConcurrencyOption(conc), lz4.OutputLimitOption(limit)); err != nil {
+					t.Fatal(err)
+				}
+				got, err := io.ReadAll(zr)
+				checkOutputLimit(t, got, err, want, exceeded)
+			})
+			t.Run(prefix+"/WriteTo", func(t *testing.T) {
+				zr := lz4.NewReader(bytes.NewReader(stream))
+				if err := zr.Apply(lz4.ConcurrencyOption(conc), lz4.OutputLimitOption(limit)); err != nil {
+					t.Fatal(err)
+				}
+				var out bytes.Buffer
+				_, err := zr.WriteTo(&out)
+				checkOutputLimit(t, out.Bytes(), err, want, exceeded)
+			})
+		}
+	}
+}
+
+// Reset restores the full budget, with no concurrent read-ahead left over.
+func TestReaderOutputLimitReset(t *testing.T) {
+	raw := make([]byte, 1024)
+	for i := range raw {
+		raw[i] = byte(i%251 + i/513)
+	}
+	frame := makeFrame(t, raw)
+	half := makeFrame(t, raw[:512])
+
+	for _, conc := range []int{1, 4} {
+		t.Run(fmt.Sprintf("concurrency=%d", conc), func(t *testing.T) {
+			zr := lz4.NewReader(bytes.NewReader(frame))
+			if err := zr.Apply(lz4.ConcurrencyOption(conc), lz4.OutputLimitOption(512)); err != nil {
+				t.Fatal(err)
+			}
+			got, err := io.ReadAll(zr)
+			if !errors.Is(err, lz4.ErrOutputLimitExceeded) {
+				t.Fatalf("got error %v, want ErrOutputLimitExceeded", err)
+			}
+			if !bytes.Equal(got, raw[:512]) {
+				t.Fatalf("got %d bytes, want 512", len(got))
+			}
+			// The budget is restored: a frame within it reads in full.
+			for i := 0; i < 2; i++ {
+				zr.Reset(bytes.NewReader(half))
+				got, err = io.ReadAll(zr)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !bytes.Equal(got, raw[:512]) {
+					t.Fatalf("after Reset: got %d bytes, want 512", len(got))
+				}
+			}
+			// And a frame over it trips the limit again, at the same place.
+			zr.Reset(bytes.NewReader(frame))
+			got, err = io.ReadAll(zr)
+			if !errors.Is(err, lz4.ErrOutputLimitExceeded) {
+				t.Fatalf("got error %v, want ErrOutputLimitExceeded", err)
+			}
+			if !bytes.Equal(got, raw[:512]) {
+				t.Fatalf("got %d bytes, want 512", len(got))
+			}
+		})
+	}
+}
+
+// A failing destination keeps its own error; the limit must not mask it.
+func TestReaderOutputLimitBrokenWriter(t *testing.T) {
+	raw := make([]byte, 1024)
+	for i := range raw {
+		raw[i] = byte(i%251 + i/513)
+	}
+	frame := makeFrame(t, raw)
+
+	w := brokenWriter(10)
+	zr := lz4.NewReader(bytes.NewReader(frame))
+	if err := zr.Apply(lz4.OutputLimitOption(512)); err != nil {
+		t.Fatal(err)
+	}
+	n, err := zr.WriteTo(&w)
+	if n != 10 {
+		t.Fatalf("reported %d bytes written, want 10", n)
+	}
+	if err == nil || err.Error() != "broken" {
+		t.Fatalf("got error %v, want broken", err)
+	}
+}
+
+// A corrupted frame keeps its own error when the limit is not exceeded.
+func TestReaderOutputLimitCorrupt(t *testing.T) {
+	raw := make([]byte, 1024)
+	for i := range raw {
+		raw[i] = byte(i%251 + i/513)
+	}
+	frame := makeFrame(t, raw)
+	// Corrupt the content checksum, the last 4 bytes of the frame.
+	frame[len(frame)-1] ^= 0xFF
+
+	zr := lz4.NewReader(bytes.NewReader(frame))
+	if err := zr.Apply(lz4.OutputLimitOption(1024)); err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(zr)
+	if !errors.Is(err, lz4.ErrInvalidFrameChecksum) {
+		t.Fatalf("got error %v, want ErrInvalidFrameChecksum", err)
+	}
+	if !bytes.Equal(got, raw) {
+		t.Fatalf("got %d bytes, want %d", len(got), len(raw))
 	}
 }

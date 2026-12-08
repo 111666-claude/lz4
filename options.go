@@ -274,6 +274,32 @@ func OnBlockDoneOption(handler func(size int)) Option {
 	}
 }
 
+// OutputLimitOption sets the maximum total number of uncompressed bytes a
+// Reader delivers across the concatenated frames it reads (default=0, no
+// limit): it guards against decompression bombs when decoding untrusted
+// streams. A frame whose declared content size exceeds the remaining budget
+// is rejected upfront; frames that declare too little or nothing are caught
+// by counting the bytes actually delivered. Once the count would exceed the
+// limit, Read and WriteTo deliver only up to it and return
+// ErrOutputLimitExceeded; reaching it exactly is not an error. Reset
+// restores the full budget. A negative limit means no limit.
+func OutputLimitOption(limit int64) Option {
+	if limit < 0 {
+		limit = 0
+	}
+	return func(a applier) error {
+		switch rw := a.(type) {
+		case nil:
+			s := fmt.Sprintf("OutputLimitOption(%d)", limit)
+			return lz4errors.Error(s)
+		case *Reader:
+			rw.limit = limit
+			return nil
+		}
+		return lz4errors.ErrOptionNotApplicable
+	}
+}
+
 // LegacyOption provides support for writing LZ4 frames in the legacy format.
 //
 // See https://github.com/lz4/lz4/blob/dev/doc/lz4_Frame_format.md#legacy-frame.
